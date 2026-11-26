@@ -14,6 +14,7 @@ import {
 } from "../constants/mpoWorkflow";
 import { updateMpoExecutionInSupabase } from "../services/mpos";
 import { createAuditEventInSupabase, notifyExecutionUpdate } from "../services/notifications";
+import { getMpoPeriods, resolveSpotPeriod } from "../utils/mpoPeriod";
 
 const MONTHS = [
   "january",
@@ -453,11 +454,23 @@ const mpoPeriodMonths = (mpo = {}) => {
   return new Set(labels.map(monthIndexFromText).filter(index => index >= 0));
 };
 
+// Year a month of this MPO falls in (campaigns can run e.g. Nov 2026 – Jan 2027).
+const mpoYearForMonth = (mpo = {}, monthIndex = -1, spot = null) => {
+  if (spot) {
+    const spotPeriod = resolveSpotPeriod(spot, mpo);
+    if (spotPeriod) return spotPeriod.year;
+  }
+  const period = getMpoPeriods(mpo).find(item => item.monthIndex === monthIndex);
+  if (period) return period.year;
+  const fromSpots = (mpo.spots || []).map(item => resolveSpotPeriod(item, mpo)).find(item => item?.monthIndex === monthIndex);
+  return fromSpots ? fromSpots.year : (Number(mpo.year) || 0);
+};
+
 const dateMatchesMpoPeriod = (row, mpo) => {
   if (!row?.airedDate) return { known: false, matches: true };
   const months = mpoPeriodMonths(mpo);
-  const year = Number(mpo.year) || 0;
   const monthOk = !months.size || months.has(row.airedDate.monthIndex);
+  const year = mpoYearForMonth(mpo, row.airedDate.monthIndex);
   const yearOk = !row.airedDate.hasYear || !year || row.airedDate.year === year;
   return { known: true, matches: monthOk && yearOk };
 };
@@ -466,7 +479,7 @@ const dateMatchesSpot = (row, spot = {}, mpo = {}) => {
   if (!row?.airedDate) return { known: false, matches: true };
   const spotMonthIndex = monthIndexFromText(spot.scheduleMonth || mpo.month);
   const monthOk = spotMonthIndex < 0 || spotMonthIndex === row.airedDate.monthIndex;
-  const year = Number(mpo.year) || 0;
+  const year = mpoYearForMonth(mpo, spotMonthIndex, spot.scheduleMonth ? spot : null);
   const yearOk = !row.airedDate.hasYear || !year || row.airedDate.year === year;
   const days = Array.isArray(spot.calendarDays) ? spot.calendarDays.map(Number) : [];
   const dayOk = !days.length || days.includes(Number(row.airedDate.day));

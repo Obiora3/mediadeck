@@ -9,6 +9,17 @@ import PrintPreview from "../components/mpo/PrintPreview";
 import { buildCSV, sanitizeMPOForExport, buildMPOHTML } from "../utils/export";
 import { activeOnly, archivedOnly, isArchived, archiveRecord, restoreRecord } from "../utils/records";
 import { fmtN } from "../utils/formatters";
+import {
+  resolveMpoPeriods,
+  getMpoPeriods,
+  getMpoMonthYear,
+  resolveSpotPeriod,
+  sortMpoPeriods,
+  periodsToMpoFields,
+  periodsFitOneCampaign,
+  formatMpoPeriod,
+  formatMpoPeriods,
+} from "../utils/mpoPeriod";
 import { formatRoleLabel, hasPermission, readOnlyMessage } from "../constants/roles";
 import {
   MPO_STATUS_OPTIONS,
@@ -207,6 +218,63 @@ const truncatePdfCell = (value, maxChars) => {
   return `${text.slice(0, Math.max(0, maxChars - 3)).trim()}...`;
 };
 
+
+// Campaign month picker covering the start year and the next one, so a campaign
+// like Nov 2026 – Jan 2027 can be picked. Emits { months, month, year } in campaign order.
+const CampaignMonthPicker = ({ months = [], year = "", onChange, onError, compact = false }) => {
+  const baseYear = Number(year) || new Date().getFullYear();
+  const selectedPeriods = resolveMpoPeriods(months, baseYear);
+  const selectedKeys = new Set(selectedPeriods.map((period) => period.sortKey));
+
+  const toggle = (monthIndex, rowYear) => {
+    const key = rowYear * 12 + monthIndex;
+    const next = selectedKeys.has(key)
+      ? selectedPeriods.filter((period) => period.sortKey !== key)
+      : [...selectedPeriods, { monthIndex, year: rowYear }];
+    if (!periodsFitOneCampaign(next)) {
+      onError?.("A campaign can cover at most 12 consecutive months. Split longer plans into separate MPOs.");
+      return;
+    }
+    const fields = periodsToMpoFields(next);
+    onChange?.({ ...fields, year: fields.year || String(baseYear) });
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      {[baseYear, baseYear + 1].map((rowYear) => (
+        <div key={rowYear} style={{ display: "flex", gap: compact ? 5 : 6, flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ width: 34, fontSize: 10, fontWeight: 700, color: "var(--text3)" }}>{rowYear}</span>
+          {CALENDAR_MONTHS.map((monthName, monthIndex) => {
+            const selected = selectedKeys.has(rowYear * 12 + monthIndex);
+            return (
+              <button
+                key={monthName}
+                type="button"
+                onClick={() => toggle(monthIndex, rowYear)}
+                style={{
+                  padding: compact ? "4px 11px" : "6px 12px",
+                  borderRadius: 999,
+                  border: selected ? "2px solid var(--accent)" : "1px solid var(--border2)",
+                  background: selected ? "var(--accent)" : "var(--bg3)",
+                  color: selected ? "#000" : "var(--text2)",
+                  fontFamily: "'Syne',sans-serif",
+                  fontWeight: 700,
+                  fontSize: 11,
+                  cursor: "pointer",
+                }}
+              >
+                {monthName.slice(0, 3)}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+      {selectedPeriods.length > 0 && (
+        <div style={{ fontSize: 10, color: "var(--green)" }}>✓ {formatMpoPeriods(selectedPeriods)}</div>
+      )}
+    </div>
+  );
+};
 
 const InlineDailyCalendar = ({ month, year, calRows = [], setCalRows, vendorRates = [], fmtN, blankCalRow, campaignMaterials = [], onAdd }) => {
   const dayTotal = (dayCounts = {}) => Object.values(dayCounts || {}).reduce((sum, value) => sum + (Number(value) || 0), 0);
@@ -655,7 +723,7 @@ const buildMpoPdfBytes = (mpo) => {
   addSpacer(4);
   addLabelValue('MPO Number', mpo.mpoNo || 'Draft');
   addLabelValue('Date', mpo.date || '-');
-  addLabelValue('Period', `${(mpo.months || []).length ? mpo.months.join(', ') : (mpo.month || '-')} ${mpo.year || ''}`.trim());
+  addLabelValue('Period', formatMpoPeriod(mpo) || '-');
   addLabelValue('Client', mpo.clientName || '-');
   addLabelValue('Brand', mpo.brand || '-');
   addLabelValue('Campaign', mpo.campaignName || '-');
@@ -1473,6 +1541,7 @@ const buildCompositePlanScheduleColumnMap = (layout, yearValue = "") => {
 
   let currentMonthIndex = -1;
   let previousDayNumber = null;
+  let yearOffset = 0; // bumps when the grid rolls from December into January
 
   const firstExplicitMonthIndex = (() => {
     for (let col = layout.scheduleStartCol; col <= layout.scheduleEndCol; col += 1) {
@@ -1489,19 +1558,23 @@ const buildCompositePlanScheduleColumnMap = (layout, yearValue = "") => {
 
     const explicitMonth = normalizePlanMonthName(monthHeader[col]);
     if (explicitMonth) {
-      currentMonthIndex = PLAN_MONTH_NAMES.indexOf(explicitMonth.toLowerCase());
+      const nextIndex = PLAN_MONTH_NAMES.indexOf(explicitMonth.toLowerCase());
+      if (currentMonthIndex >= 0 && nextIndex < currentMonthIndex) yearOffset += 1;
+      currentMonthIndex = nextIndex;
     } else if (currentMonthIndex === -1) {
       currentMonthIndex = 0;
     } else if (previousDayNumber !== null && dayNumber < previousDayNumber) {
+      if (currentMonthIndex === 11) yearOffset += 1;
       currentMonthIndex = (currentMonthIndex + 1) % 12;
     }
 
-    const actualDate = new Date(fallbackYear, Math.max(0, currentMonthIndex), dayNumber);
+    const actualDate = new Date(fallbackYear + yearOffset, Math.max(0, currentMonthIndex), dayNumber);
     scheduleColumns[col] = {
       col,
       weekday: actualDate.toLocaleDateString("en-NG", { weekday: "short" }),
       dayNumber: actualDate.getDate(),
-      monthLabel: actualDate.toLocaleDateString("en-NG", { month: "long" }),
+      monthLabel: PLAN_IMPORT_MONTHS[actualDate.getMonth()],
+      scheduleYear: actualDate.getFullYear(),
       isoDate: actualDate.toISOString().slice(0, 10),
       date: actualDate,
     };
@@ -1727,10 +1800,11 @@ const parseCompositeMediaPlanRows = (sheetRows = [], vendors = [], sourceSheet =
       if (count <= 0) continue;
       const columnMeta = scheduleColumnMap[col];
       if (!columnMeta) continue;
-      const monthKey = columnMeta.monthLabel || "";
+      const monthKey = `${columnMeta.monthLabel || ""} ${columnMeta.scheduleYear || ""}`;
       if (!monthlySliceMap.has(monthKey)) {
         monthlySliceMap.set(monthKey, {
-          scheduleMonth: monthKey,
+          scheduleMonth: columnMeta.monthLabel || "",
+          scheduleYear: columnMeta.scheduleYear || null,
           dayCounts: {},
           scheduledFromGrid: 0,
         });
@@ -1891,6 +1965,7 @@ const parseCompositeMediaPlanRows = (sheetRows = [], vendors = [], sourceSheet =
         paidSpots: slicePaid,
         dayCounts: slice.dayCounts || {},
         scheduleMonth: slice.scheduleMonth || "",
+        scheduleYear: slice.scheduleYear || null,
         importedGross: importedGross > 0 ? importedGross : (slicePaid * ratePerSpot),
         discountPct,
         hasImportedDiscountPct,
@@ -2144,12 +2219,14 @@ const parseWeeklyFlightingPlanRows = (sheetRows = [], vendors = [], sourceSheet 
 
   const baseYear = Number(yearValue) || new Date().getFullYear();
   const { monthIndexes, assumed } = resolveWeeklyPlanMonths(layout, selectedMonths);
+  // Same wrap rule as saved MPOs: Nov, Dec, Jan starting 2026 -> Jan is 2027.
+  const slotPeriods = resolveMpoPeriods(monthIndexes.map((index) => PLAN_IMPORT_MONTHS[index]), baseYear);
   const mediumLabel = inferWeeklyPlanMedium(sheetRows, layout);
   const warnings = [];
   const parsedRows = [];
 
   if (assumed) {
-    warnings.push(`Plan covers ${layout.monthSlotCount} month(s) but not all were selected in Setup. Assumed ${monthIndexes.map((index) => PLAN_IMPORT_MONTHS[index]).join(", ")} — select the campaign months and re-upload if this is wrong.`);
+    warnings.push(`Plan covers ${layout.monthSlotCount} month(s) but not all were selected in Setup. Assumed ${formatMpoPeriods(slotPeriods)} — select the campaign months and re-upload if this is wrong.`);
   }
 
   // Preamble "SCOPE: LAGOS" acts as the default market.
@@ -2180,11 +2257,13 @@ const parseWeeklyFlightingPlanRows = (sheetRows = [], vendors = [], sourceSheet 
     layout.weekColumns.forEach(({ col, weekNumber, monthSlot }) => {
       const count = Math.round(planCellNumber(row[col]));
       if (count <= 0) return;
-      const monthIndex = monthIndexes[monthSlot] ?? 0;
-      const sliceYear = baseYear + (monthIndex < monthIndexes[0] ? 1 : 0);
+      const period = slotPeriods[monthSlot] || slotPeriods[0];
+      const monthIndex = period?.monthIndex ?? 0;
+      const sliceYear = period?.year ?? baseYear;
       const monthLabel = PLAN_IMPORT_MONTHS[monthIndex];
-      if (!sliceMap.has(monthLabel)) sliceMap.set(monthLabel, { scheduleMonth: monthLabel, dayCounts: {}, scheduledFromGrid: 0 });
-      const slice = sliceMap.get(monthLabel);
+      const sliceKey = `${monthLabel} ${sliceYear}`;
+      if (!sliceMap.has(sliceKey)) sliceMap.set(sliceKey, { scheduleMonth: monthLabel, scheduleYear: sliceYear, dayCounts: {}, scheduledFromGrid: 0 });
+      const slice = sliceMap.get(sliceKey);
       const targets = weekdays.length ? weekdays : [-1];
       for (let spot = 0; spot < count; spot += 1) {
         const day = resolveWeeklyPlanDay(sliceYear, monthIndex, weekNumber, targets[spot % targets.length]);
@@ -2245,6 +2324,7 @@ const parseWeeklyFlightingPlanRows = (sheetRows = [], vendors = [], sourceSheet 
         paidSpots: sliceSpots,
         dayCounts: slice.dayCounts,
         scheduleMonth: slice.scheduleMonth,
+        scheduleYear: slice.scheduleYear || null,
         importedGross: sliceSpots * ratePerSpot,
         discountPct: discountPct ?? 0,
         hasImportedDiscountPct: discountPct !== null,
@@ -2268,7 +2348,7 @@ const parseWeeklyFlightingPlanRows = (sheetRows = [], vendors = [], sourceSheet 
   return {
     layout,
     template: "weekly",
-    resolvedMonths: monthIndexes.map((index) => PLAN_IMPORT_MONTHS[index]),
+    resolvedPeriods: slotPeriods,
     parsedRows,
     blockedRows: parsedRows.filter((row) => (row.errors || []).length > 0),
     groups: groupParsedMediaPlanRows(parsedRows, mediumLabel, { discountPct: null, commissionPct: null }, { deriveNet: false }),
@@ -2386,8 +2466,16 @@ const findMatchingVendorRateForImportRow = (row = {}, vendorRates = []) => {
 };
 
 const buildImportedMpoRecord = ({ group, campaign, client, vendor, rates = [], user, appSettings, months, year, mpoNo, importBatchId = "", sourceFileName = "" }) => {
-  const selectedMonths = Array.isArray(months) ? months : [];
-  const scheduleLabel = selectedMonths.length ? `${selectedMonths.join(", ")} ${year}`.trim() : `${year}`.trim();
+  const selectedPeriods = resolveMpoPeriods(Array.isArray(months) ? months : [], year);
+  const periodSource = { months, year };
+  const rowYear = (row) => row.scheduleYear || getMpoMonthYear(periodSource, row.scheduleMonth);
+  const rowPeriods = group.rows
+    .filter((row) => row.scheduleMonth)
+    .map((row) => ({ monthIndex: PLAN_IMPORT_MONTHS.indexOf(row.scheduleMonth), year: rowYear(row) }))
+    .filter((period) => period.monthIndex >= 0);
+  const unionPeriods = sortMpoPeriods([...selectedPeriods, ...rowPeriods]);
+  const periodFields = periodsToMpoFields(periodsFitOneCampaign(unionPeriods) ? unionPeriods : selectedPeriods);
+  const scheduleLabel = selectedPeriods.length ? formatMpoPeriods(selectedPeriods) : `${year}`.trim();
   const roundMoney = (value) => roundMoneyValue(value, appSettings);
   const vendorRatesForImport = activeOnly(rates).filter(rate => rate.vendorId === vendor?.id);
   const matchedRates = group.rows.map((row) => findMatchingVendorRateForImportRow(row, vendorRatesForImport));
@@ -2407,7 +2495,7 @@ const buildImportedMpoRecord = ({ group, campaign, client, vendor, rates = [], u
       rateId: matchedRate?.id || "",
       ratePerSpot: resolvedRatePerSpot,
       customRate: resolvedRatePerSpot ? String(resolvedRatePerSpot) : "",
-      scheduleMonth: row.scheduleMonth ? `${row.scheduleMonth} ${year}`.trim() : scheduleLabel,
+      scheduleMonth: row.scheduleMonth ? `${row.scheduleMonth} ${rowYear(row)}`.trim() : scheduleLabel,
       calendarDays: expandCountsToDays(row.dayCounts || {}),
       isComplimentary: false,
       sourceSheet: row.sourceSheet || "",
@@ -2452,9 +2540,9 @@ const buildImportedMpoRecord = ({ group, campaign, client, vendor, rates = [], u
     vendorId: vendor?.id || "",
     mpoNo,
     date: new Date().toISOString().slice(0, 10),
-    month: selectedMonths[0] || "",
-    months: selectedMonths,
-    year: String(year || new Date().getFullYear()),
+    month: periodFields.month,
+    months: periodFields.months,
+    year: periodFields.year || String(year || new Date().getFullYear()),
     medium: group.medium || campaign?.medium || "",
     signedBy: "",
     signedTitle: "",
@@ -2669,12 +2757,6 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
     throw lastError;
   };
 
-  const toggleMonth = (monthValue) => {
-    setSelectedMonths((current) => current.includes(monthValue)
-      ? current.filter((item) => item !== monthValue)
-      : PLAN_IMPORT_MONTHS.filter((item) => [...current, monthValue].includes(item)));
-  };
-
 
   const handleFile = async (file) => {
     if (!file) return;
@@ -2725,9 +2807,13 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
       parseCandidates.sort((a, b) => b.score - a.score);
       const best = parseCandidates[0].parsed;
       // Weekly plans say "MONTH 1/2/3"; keep the campaign months in step with what the parser used.
-      if (best.template === "weekly" && (best.resolvedMonths || []).length) {
-        const merged = PLAN_IMPORT_MONTHS.filter((month) => selectedMonths.includes(month) || best.resolvedMonths.includes(month));
-        if (merged.length !== selectedMonths.length) setSelectedMonths(merged);
+      if (best.template === "weekly" && (best.resolvedPeriods || []).length) {
+        const merged = sortMpoPeriods([...resolveMpoPeriods(selectedMonths, year), ...best.resolvedPeriods]);
+        if (merged.length !== selectedMonths.length && periodsFitOneCampaign(merged)) {
+          const fields = periodsToMpoFields(merged);
+          setSelectedMonths(fields.months);
+          setYear(fields.year);
+        }
       }
 
       setParsedRows(best.parsedRows || []);
@@ -2973,31 +3059,12 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
                 <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text3)", textTransform: "uppercase", letterSpacing: ".08em", marginBottom: 8 }}>
                   Campaign Month(s)
                 </div>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {PLAN_IMPORT_MONTHS.map((monthValue) => {
-                    const selected = selectedMonths.includes(monthValue);
-                    return (
-                      <button
-                        key={monthValue}
-                        type="button"
-                        onClick={() => toggleMonth(monthValue)}
-                        style={{
-                          padding: "6px 12px",
-                          borderRadius: 999,
-                          border: selected ? "2px solid var(--accent)" : "1px solid var(--border2)",
-                          background: selected ? "rgba(240,165,0,.14)" : "var(--bg3)",
-                          color: selected ? "var(--accent)" : "var(--text2)",
-                          fontFamily: "'Syne',sans-serif",
-                          fontWeight: 700,
-                          fontSize: 11,
-                          cursor: "pointer",
-                        }}
-                      >
-                        {monthValue.slice(0, 3)}
-                      </button>
-                    );
-                  })}
-                </div>
+                <CampaignMonthPicker
+                  months={selectedMonths}
+                  year={year}
+                  onChange={(fields) => { setSelectedMonths(fields.months); setYear(fields.year); }}
+                  onError={(msg) => onToast?.({ msg, type: "error" })}
+                />
               </div>
             </Card>
 
@@ -3379,20 +3446,15 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
     if (firstMatch) return firstMatch;
     return months.find(monthName => raw.toLowerCase().includes(monthName.toLowerCase())) || "";
   };
-  const deriveMonthsFromSpotRows = (spotRows = [], fallbackMonths = []) => {
-    const monthSet = new Set();
-    (spotRows || []).forEach((spot) => {
-      const monthName = extractMonthNameFromScheduleLabel(spot?.scheduleMonth);
-      if (monthName) monthSet.add(monthName);
-    });
-    if (!monthSet.size) {
-      (fallbackMonths || []).forEach((monthName) => {
-        const normalized = extractMonthNameFromScheduleLabel(monthName);
-        if (normalized) monthSet.add(normalized);
-      });
-    }
-    return months.filter((monthName) => monthSet.has(monthName));
+  // { months, month, year } in campaign order, taken from the spots' "Month YYYY" labels
+  // (falling back to the months picked in Step 1) so a Nov–Jan campaign saves as Nov, Dec, Jan.
+  const derivePeriodFieldsFromSpotRows = (spotRows = []) => {
+    const spotPeriods = (spotRows || []).map((spot) => resolveSpotPeriod(spot, mpoData)).filter(Boolean);
+    const sorted = sortMpoPeriods(spotPeriods);
+    const periods = sorted.length && periodsFitOneCampaign(sorted) ? sorted : getMpoPeriods(mpoData);
+    return periodsToMpoFields(periods);
   };
+  const mpoMonthYear = (monthName) => getMpoMonthYear(mpoData, monthName);
 
   const buildCalDataFromSpots = (spotRows = []) => {
     const next = {};
@@ -3448,7 +3510,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
           rateId: row.rateId,
           ratePerSpot,
           customRate: row.isComplimentary ? "" : row.customRate,
-          scheduleMonth: `${monthName} ${mpoData.year}`.trim(),
+          scheduleMonth: `${monthName} ${mpoMonthYear(monthName)}`.trim(),
           calendarDays,
           isComplimentary: !!row.isComplimentary,
         }, totalScheduledSpots, bonusSpots));
@@ -3946,7 +4008,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
         ratePerSpot,
         customRate: row.isComplimentary ? "" : row.customRate,
         calendarDays,
-        scheduleMonth: monthLabel || mpoData.month,
+        scheduleMonth: monthLabel || getMpoPeriods(mpoData)[0]?.label || mpoData.month,
         isComplimentary: !!row.isComplimentary,
       }, totalScheduledSpots, bonusSpots));
     });
@@ -3998,8 +4060,9 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
           : genMpoNo(brandForMpoNo, mpos)
       );
       const existingExec = editId ? (mpos.find(m => m.id === editId) || {}) : {};
-      const derivedMonths = deriveMonthsFromSpotRows(effectiveSpots, mpoData.months?.length ? mpoData.months : [mpoData.month]);
-      const record = { id: editId || uid(), ...mpoData, preparedSignature: mpoData.preparedSignature || user?.signatureDataUrl || "", signedSignature: mpoData.signedSignature || "", agencyEmail: mpoData.agencyEmail || user?.agencyEmail || "", agencyPhone: mpoData.agencyPhone || user?.agencyPhone || "", mpoNo: generatedMpoNo, vendorName: vendor?.name || "", vendorLocation: vendor?.location || "", clientName: client?.name || "", campaignName: campaign?.name || "", brand: campaign?.brand || "", medium: mpoData.medium || campaign?.medium || "", month: derivedMonths[0] || mpoData.month || "", months: derivedMonths, spots: effectiveSpots, totalSpots, totalGross, discPct, discAmt, lessDisc, commPct, commAmt: commAmt, afterComm, surchPct, surchAmt, surchLabel: surcharge.label, netVal, vatPct: VAT_RATE, vatAmt, grandTotal, terms: appSettings?.mpoTerms || DEFAULT_APP_SETTINGS.mpoTerms, roundToWholeNaira: !!appSettings?.roundToWholeNaira,
+      const derivedPeriod = derivePeriodFieldsFromSpotRows(effectiveSpots);
+      const derivedMonths = derivedPeriod.months;
+      const record = { id: editId || uid(), ...mpoData, preparedSignature: mpoData.preparedSignature || user?.signatureDataUrl || "", signedSignature: mpoData.signedSignature || "", agencyEmail: mpoData.agencyEmail || user?.agencyEmail || "", agencyPhone: mpoData.agencyPhone || user?.agencyPhone || "", mpoNo: generatedMpoNo, vendorName: vendor?.name || "", vendorLocation: vendor?.location || "", clientName: client?.name || "", campaignName: campaign?.name || "", brand: campaign?.brand || "", medium: mpoData.medium || campaign?.medium || "", month: derivedMonths[0] || mpoData.month || "", months: derivedMonths, year: derivedPeriod.year || mpoData.year || "", spots: effectiveSpots, totalSpots, totalGross, discPct, discAmt, lessDisc, commPct, commAmt: commAmt, afterComm, surchPct, surchAmt, surchLabel: surcharge.label, netVal, vatPct: VAT_RATE, vatAmt, grandTotal, terms: appSettings?.mpoTerms || DEFAULT_APP_SETTINGS.mpoTerms, roundToWholeNaira: !!appSettings?.roundToWholeNaira,
         dispatchStatus: existingExec.dispatchStatus || "pending",
         dispatchedAt: existingExec.dispatchedAt || null,
         dispatchedBy: existingExec.dispatchedBy || null,
@@ -4227,7 +4290,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
     csvRows.push(["","","","","",`VAT (${previewSource.vatPct || 7.5}%)`,"",Math.round(previewSource.vatAmt||0)]);
     csvRows.push(["","","","","","TOTAL PAYABLE","",Math.round(previewSource.grandTotal||0)]);
     const csv = buildCSV(csvRows, csvHeaders);
-    setPreview({ html, csv, title: `MPO — ${previewSource.mpoNo || "Draft"} | ${previewSource.vendorName} | ${previewSource.month} ${previewSource.year}` });
+    setPreview({ html, csv, title: `MPO — ${previewSource.mpoNo || "Draft"} | ${previewSource.vendorName} | ${formatMpoPeriod(previewSource)}` });
   };
 
   const statusColors = MPO_STATUS_COLORS;
@@ -4282,7 +4345,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
     if (groupBy === "client") return mpo.clientName || "No Client";
     if (groupBy === "vendor") return mpo.vendorName || "No Vendor";
     if (groupBy === "status") return MPO_STATUS_LABELS[mpo.status || "draft"] || mpo.status || "Draft";
-    if (groupBy === "month") return [`${(Array.isArray(mpo.months) && mpo.months.length ? mpo.months.join("–") : mpo.month || "")}`, mpo.year].filter(Boolean).join(" ") || "No Date";
+    if (groupBy === "month") return formatMpoPeriod(mpo, { short: true }) || "No Date";
     return "all";
   };
   const mpoGroups = groupBy === "none"
@@ -4904,7 +4967,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                     {m.mpoNo || "MPO"} <span style={{ color: "var(--text3)", fontSize: 14 }}>— {m.vendorName}</span>
                   </div>
                   <div style={{ fontSize: 13, color: "var(--text2)", marginTop: 8, lineHeight: 1.45 }}>
-                    {m.clientName} {m.brand && `· ${m.brand}`} · {(m.months || []).length > 1 ? (m.months || []).join("-") : m.month} {m.year} · {m.totalSpots} spots
+                    {m.clientName} {m.brand && `· ${m.brand}`} · {formatMpoPeriod(m, { short: true })} · {m.totalSpots} spots
                   </div>
                   <div
                     className="mpo-list-card-main-badges"
@@ -5431,30 +5494,15 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                 <div style={{ display: "grid", gridTemplateColumns: "3fr 1fr", gap: 11, alignItems: "start" }}>
                   <div>
                     <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text3)", textTransform: "uppercase", letterSpacing: ".08em", marginBottom: 6 }}>Campaign Month(s)</div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                      {months.map(m => {
-                        const key = `${m} ${mpoData.year || new Date().getFullYear()}`;
-                        const selected = (mpoData.months || []).includes(m) || mpoData.month === m;
-                        return (
-                          <button key={m} onClick={() => {
-                            const cur = mpoData.months?.length ? [...mpoData.months] : (mpoData.month ? [mpoData.month] : []);
-                            const next = cur.includes(m) ? cur.filter(x => x !== m) : [...cur, m];
-                            const sorted = months.filter(x => next.includes(x));
-                            setMpoData(d => ({ ...d, months: sorted, month: sorted[0] || "" }));
-                          }}
-                          style={{ padding: "4px 11px", borderRadius: 20, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "'Syne',sans-serif", border: selected ? "2px solid var(--accent)" : "1px solid var(--border2)", background: selected ? "var(--accent)" : "var(--bg3)", color: selected ? "#000" : "var(--text2)", transition: "all .12s" }}>
-                            {m.slice(0,3)}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {(mpoData.months || []).length > 0 && (
-                      <div style={{ marginTop: 6, fontSize: 10, color: "var(--green)" }}>
-                        ✓ {(mpoData.months||[]).join(", ")}
-                      </div>
-                    )}
+                    <CampaignMonthPicker
+                      compact
+                      months={mpoData.months?.length ? mpoData.months : (mpoData.month ? [mpoData.month] : [])}
+                      year={mpoData.year}
+                      onChange={(fields) => setMpoData(d => ({ ...d, ...fields }))}
+                      onError={(msg) => setToast({ msg, type: "error" })}
+                    />
                   </div>
-                  <Field label="Year" value={mpoData.year} onChange={upd("year")} placeholder="2025" />
+                  <Field label="Start Year" value={mpoData.year} onChange={upd("year")} placeholder="2025" />
                 </div>
                 <Field label="Medium" value={mpoData.medium} onChange={upd("medium")} options={["Television","Radio","Print","Digital","OOH","Multi-Platform"]} />
                 <Field label="Transmit Instruction" value={mpoData.transmitMsg} onChange={upd("transmitMsg")} placeholder={`PLEASE TRANSMIT SPOTS ON ${vendor?.name || "VENDOR"} AS SCHEDULED`} rows={2} />
@@ -5505,7 +5553,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                       {selectedMonths.map(m => (
                         <button key={m} onClick={() => setActiveCalMonth(m)}
                           style={{ flex: 1, padding: "9px 8px", border: "none", background: curCalMonth === m ? "var(--accent)" : "transparent", color: curCalMonth === m ? "#000" : "var(--text2)", fontFamily: "'Syne',sans-serif", fontWeight: 700, fontSize: 12, cursor: "pointer", borderRight: "1px solid var(--border)", transition: "all .15s" }}>
-                          {m.slice(0,3)} <span style={{ fontSize: 10, opacity: .7 }}>{mpoData.year?.slice(-2)}</span>
+                          {m.slice(0,3)} <span style={{ fontSize: 10, opacity: .7 }}>{String(mpoMonthYear(m)).slice(-2)}</span>
                           {(calData[m] || []).some(r => totalCountFromDayCounts(r.dayCounts || {}) > 0) && (
                             <span style={{ marginLeft: 4, background: "rgba(34,197,94,.25)", color: "var(--green)", borderRadius: 10, padding: "1px 5px", fontSize: 9 }}>✓</span>
                           )}
@@ -5514,7 +5562,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                     </div>
                   )}
                   <InlineDailyCalendar
-                    month={curCalMonth} year={mpoData.year}
+                    month={curCalMonth} year={String(mpoMonthYear(curCalMonth))}
                     calRows={getStableCalRows(curCalMonth)}
                     setCalRows={fn => setStableCalRows(curCalMonth, fn)}
                     vendorRates={vendorRates} fmtN={fmtN}
@@ -5522,7 +5570,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                     campaignMaterials={campaign?.materialList || []}
                     onAdd={() => {
                       const rows = getStableCalRows(curCalMonth);
-                      addFromCalendarSchedule(rows, `${curCalMonth} ${mpoData.year}`);
+                      addFromCalendarSchedule(rows, `${curCalMonth} ${mpoMonthYear(curCalMonth)}`);
                       const nextCalData = { ...calData, [curCalMonth]: rows };
                       setCalData(nextCalData);
                       calMonthFallbackRowsRef.current = nextCalData;
@@ -5789,7 +5837,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
             </Card>
             <Card>
               <h3 style={{ fontFamily: "'Syne',sans-serif", fontWeight: 700, marginBottom: 15, fontSize: 14 }}>MPO Summary</h3>
-              {[["Client", client?.name || "—"], ["Brand", campaign?.brand || "—"], ["Campaign", campaign?.name || "—"], ["Vendor", vendor?.name || "—"], ["MPO No.", mpoData.mpoNo || "—"], ["Period", `${(mpoData.months||[]).length > 1 ? (mpoData.months||[]).join(", ") : (mpoData.month || "—")} ${mpoData.year}`], ["Total Spots", totalSpots], ["Gross", fmtN(totalGross)], ["Net Payable", fmtN(grandTotal)]].map(([l, v]) => (
+              {[["Client", client?.name || "—"], ["Brand", campaign?.brand || "—"], ["Campaign", campaign?.name || "—"], ["Vendor", vendor?.name || "—"], ["MPO No.", mpoData.mpoNo || "—"], ["Period", formatMpoPeriod(mpoData) || "—"], ["Total Spots", totalSpots], ["Gross", fmtN(totalGross)], ["Net Payable", fmtN(grandTotal)]].map(([l, v]) => (
                 <div key={l} style={{ display: "flex", justifyContent: "space-between", padding: "7px 0", borderBottom: "1px solid var(--border)", fontSize: 12 }}>
                   <span style={{ color: "var(--text3)", fontWeight: 600 }}>{l}</span>
                   <span style={{ fontWeight: 600 }}>{v}</span>
@@ -5847,7 +5895,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                 <div>📋 <strong>{campaign?.name || "No campaign selected"}</strong></div>
                 <div>🏢 <strong>{vendor?.name || "No vendor selected"}</strong></div>
                 <div>👥 {client?.name || "—"}{campaign?.brand && ` · ${campaign.brand}`}</div>
-                <div>📅 {mpoData.month} {mpoData.year} · MPO: {mpoData.mpoNo || "—"}</div>
+                <div>📅 {formatMpoPeriod(mpoData, { short: true })} · MPO: {mpoData.mpoNo || "—"}</div>
                 <div>📋 {totalSpots} spots · {spots.length} rows</div>
                 <div style={{ marginTop: 10, padding: "13px 15px", background: "rgba(240,165,0,.1)", borderRadius: 10, border: "1px solid rgba(240,165,0,.2)" }}>
                   <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 3 }}>TOTAL AMOUNT PAYABLE</div>

@@ -5,6 +5,7 @@ import { fmtN } from "../utils/formatters";
 import { formatRoleLabel } from "../constants/roles";
 import { getMpoWorkflowMeta, isMpoAwaitingUser, MPO_STATUS_LABELS } from "../constants/mpoWorkflow";
 import { Card, Stat, Btn } from "../components/ui/primitives";
+import { formatMpoPeriod } from "../utils/mpoPeriod";
 
 const isArchived = (item) => Boolean(item?.archivedAt);
 const activeOnly = (items = []) => (Array.isArray(items) ? items.filter(item => !isArchived(item)) : []);
@@ -154,7 +155,7 @@ const Dashboard = ({ user, vendors, clients, campaigns, rates, mpos, notificatio
                     <div style={{ width: 38, height: 38, background: "rgba(240,165,0,.12)", borderRadius: 9, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 17, flexShrink: 0 }}>📄</div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 600, fontSize: 13, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.mpoNo || "MPO"} — {m.vendorName}</div>
-                      <div style={{ fontSize: 11, color: "var(--text2)" }}>{m.clientName} · {m.month} {m.year}</div>
+                      <div style={{ fontSize: 11, color: "var(--text2)" }}>{m.clientName} · {formatMpoPeriod(m, { short: true })}</div>
                     </div>
                     <div style={{ textAlign: "right", flexShrink: 0 }}>
                       <div style={{ fontWeight: 700, color: "var(--accent)", fontSize: 13 }}>{fmtN(m.netVal)}</div>
