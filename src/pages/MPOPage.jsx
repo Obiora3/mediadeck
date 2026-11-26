@@ -1911,7 +1911,20 @@ const parseCompositeMediaPlanRows = (sheetRows = [], vendors = [], sourceSheet =
     warnings.push(...rowWarnings.map(message => `Row ${rowIndex + 1}: ${message}`));
   }
 
-  const grouped = Object.values(parsedRows.reduce((acc, row) => {
+  return {
+    layout,
+    template: "composite",
+    parsedRows,
+    blockedRows: parsedRows.filter(row => (row.errors || []).length > 0),
+    groups: groupParsedMediaPlanRows(parsedRows, mediumLabel, footerPercents),
+    warnings,
+  };
+};
+
+// Shared by every media plan template: groups parsed rows into one vendor block per MPO.
+// deriveNet=false leaves importedNet at 0 so the MPO computes net from vendor commission itself.
+const groupParsedMediaPlanRows = (parsedRows = [], mediumLabel = "", footerPercents = { discountPct: null, commissionPct: null }, { deriveNet = true } = {}) => {
+  return Object.values(parsedRows.reduce((acc, row) => {
     const key = normalizeMediaPlanVendorName(row.vendorName || buildMediaPlanVendorDisplayName(row.rawVendorName || "", row.regionName || "", row.medium || mediumLabel)) || `unmatched-${row.sourceRow}`;
     if (!acc[key]) {
       acc[key] = {
@@ -1954,7 +1967,7 @@ const parseCompositeMediaPlanRows = (sheetRows = [], vendors = [], sourceSheet =
     const discountValue = group.rows.length ? totals.totalGross * (discountPct / 100) : 0;
     const lessDisc = totals.totalGross - discountValue;
     const commissionValue = lessDisc * (commissionPct / 100);
-    const importedNet = lessDisc - commissionValue;
+    const importedNet = deriveNet ? lessDisc - commissionValue : 0;
     return {
       ...group,
       totalSpots: totals.totalSpots,
@@ -1972,14 +1985,302 @@ const parseCompositeMediaPlanRows = (sheetRows = [], vendors = [], sourceSheet =
       hasBlockingErrors: group.rows.some(row => (row.errors || []).length > 0),
     };
   }).sort((a, b) => b.totalGross - a.totalGross);
+};
+
+// ─── Weekly flighting template ────────────────────────────────────────────────
+// Layout: Market | Channel | Days | Time band | Dur | Spots | Booked Rate | ... | Discount | ...
+// followed by WK 1..WK 4 columns grouped under "MONTH 1", "MONTH 2"... (or real month names).
+// The channel name appears once at the top of each block and applies to the rows beneath it.
+const WEEKLY_PLAN_WEEK_HEADER = /^(wk|week)\s*\.?\s*(\d{1,2})$/i;
+
+const findWeeklyPlanColumn = (headerRow = [], include, exclude = null) =>
+  headerRow.findIndex((cell) => {
+    const value = planTextLower(cell);
+    return value && include.test(value) && !(exclude && exclude.test(value));
+  });
+
+const detectWeeklyFlightingPlanLayout = (rows = []) => {
+  const headerIndex = rows.findIndex((row) => {
+    const cells = (row || []).map(planTextLower);
+    const weekCols = cells.filter((cell) => WEEKLY_PLAN_WEEK_HEADER.test(cell)).length;
+    const hasChannel = cells.some((cell) => /^(channel|station|vendor|media owner)s?$/.test(cell));
+    const hasTime = cells.some((cell) => /(time\s*band|time\s*belt|timebelt|time slot)/.test(cell));
+    return weekCols >= 2 && hasChannel && hasTime;
+  });
+  if (headerIndex === -1) return null;
+
+  const header = rows[headerIndex] || [];
+  const monthRow = rows[headerIndex - 1] || [];
+
+  const weekColumns = [];
+  let monthSlot = -1;
+  let monthName = "";
+  let previousWeek = 0;
+  header.forEach((cell, col) => {
+    const monthCell = planText(monthRow[col]);
+    const explicitMonth = /^month\s*\d+$/i.test(monthCell) ? "" : normalizePlanMonthName(monthCell);
+    if (monthCell && (explicitMonth || /^month\s*\d+$/i.test(monthCell))) {
+      monthSlot += 1;
+      monthName = explicitMonth;
+      previousWeek = 0;
+    }
+    const match = planText(cell).match(WEEKLY_PLAN_WEEK_HEADER);
+    if (!match) return;
+    const weekNumber = Number(match[2]) || 1;
+    if (monthSlot === -1) monthSlot = 0;
+    else if (weekNumber <= previousWeek) {
+      // No month header above: a week number that resets means a new month began.
+      monthSlot += 1;
+      monthName = "";
+    }
+    previousWeek = weekNumber;
+    weekColumns.push({ col, weekNumber, monthSlot, monthName });
+  });
+
+  return {
+    template: "weekly",
+    headerRow: headerIndex,
+    dataStartRow: headerIndex + 1,
+    marketCol: findWeeklyPlanColumn(header, /^(market|region|scope|location)$/),
+    channelCol: findWeeklyPlanColumn(header, /^(channel|station|vendor|media owner)s?$/),
+    daysCol: findWeeklyPlanColumn(header, /^(days?|wd|weekdays?)$/),
+    timeCol: findWeeklyPlanColumn(header, /(time\s*band|time\s*belt|timebelt|time slot)/),
+    programmeCol: findWeeklyPlanColumn(header, /(programme|program)/),
+    materialCol: findWeeklyPlanColumn(header, /(material|creative)/),
+    durationCol: findWeeklyPlanColumn(header, /(dur|secs|seconds)/),
+    spotsCol: findWeeklyPlanColumn(header, /^(spots|no\.?\s*of\s*spots|total\s*spots)$/),
+    rateCol: (() => {
+      const booked = findWeeklyPlanColumn(header, /(booked\s*rate|rate\s*card\s*rate|gross\s*rate)/);
+      return booked >= 0 ? booked : findWeeklyPlanColumn(header, /rate/, /(vat|negotiated|value|net)/);
+    })(),
+    discountPctCol: findWeeklyPlanColumn(header, /(discount|disc)/, /(value|amount)/),
+    grossValueCol: findWeeklyPlanColumn(header, /(rate\s*card\s*value|gross\s*value)/),
+    monthSlotCount: weekColumns.reduce((max, item) => Math.max(max, item.monthSlot + 1), 0),
+    weekColumns,
+  };
+};
+
+const parseWeeklyPlanPercent = (value) => {
+  if (!planCellHasValue(value)) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value > 0 && value <= 1 ? value * 100 : value;
+  const parsed = Number(planText(value).replace(/[%,\s]/g, ""));
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+const normalizeWeeklyPlanTimeBand = (value) => {
+  if (typeof value === "number" && Number.isFinite(value) && value < 1) {
+    const minutes = Math.round(value * 24 * 60);
+    return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  }
+  return planText(value)
+    .replace(/(\d{1,2}:\d{2}):\d{2}/g, "$1")
+    .replace(/\s*[-–—]\s*/g, "-");
+};
+
+// "Fri" -> [5]; "Mon-Fri" -> [1..5]; "Mon, Wed & Fri" -> [1,3,5]
+const parseWeeklyPlanWeekdays = (value) => {
+  const text = planTextLower(value);
+  if (!text) return [];
+  const indexOf = (token) => PLAN_IMPORT_WEEKDAYS.indexOf(String(token || "").trim().slice(0, 3));
+  const result = new Set();
+  text.split(/[,/&]|\band\b/).forEach((part) => {
+    const range = part.split(/\s*(?:-|–|to)\s*/).map(indexOf).filter((index) => index >= 0);
+    if (range.length === 2 && part.match(/-|–|to/)) {
+      for (let step = 0, day = range[0]; step < 7; step += 1, day = (day + 1) % 7) {
+        result.add(day);
+        if (day === range[1]) break;
+      }
+    } else {
+      range.forEach((index) => result.add(index));
+    }
+  });
+  return [...result];
+};
+
+// Day-of-month for the Nth occurrence (week 1 = days 1-7) of a weekday, clamped to the month.
+const resolveWeeklyPlanDay = (yearValue, monthIndex, weekNumber, weekday) => {
+  const daysInMonth = new Date(yearValue, monthIndex + 1, 0).getDate();
+  const weekStart = Math.min(daysInMonth, 1 + (Math.max(1, weekNumber) - 1) * 7);
+  if (weekday < 0) return weekStart;
+  const firstWeekday = new Date(yearValue, monthIndex, weekStart).getDay();
+  const day = weekStart + ((weekday - firstWeekday + 7) % 7);
+  return day <= daysInMonth ? day : Math.max(1, day - 7);
+};
+
+const inferWeeklyPlanMedium = (rows = [], layout = {}) => {
+  const preamble = rows.slice(0, layout.headerRow + 1).map(getPlanRowSummaryText).join(" | ").toLowerCase();
+  if (/radio/.test(preamble)) return "Radio";
+  if (/(television|terrestial|terrestrial|\btv\b)/.test(preamble)) return "Television";
+  const channels = rows.slice(layout.dataStartRow).map((row) => planText(row?.[layout.channelCol])).filter(Boolean);
+  if (channels.length && channels.filter((name) => /\bfm\b|radio/i.test(name)).length >= channels.length / 2) return "Radio";
+  if (channels.length && channels.filter((name) => /\btv\b|television/i.test(name)).length >= channels.length / 2) return "Television";
+  return "";
+};
+
+// Maps MONTH 1..N onto real months: explicit month headers win, then the campaign months
+// picked in Setup, then consecutive months after the last known one.
+const resolveWeeklyPlanMonths = (layout, selectedMonths = []) => {
+  const picked = (selectedMonths || []).map((month) => PLAN_IMPORT_MONTHS.indexOf(month)).filter((index) => index >= 0);
+  const explicitBySlot = {};
+  layout.weekColumns.forEach((item) => {
+    if (item.monthName) explicitBySlot[item.monthSlot] = PLAN_IMPORT_MONTHS.indexOf(item.monthName);
+  });
+  const resolved = [];
+  let assumed = false;
+  for (let slot = 0; slot < layout.monthSlotCount; slot += 1) {
+    if (explicitBySlot[slot] >= 0) resolved.push(explicitBySlot[slot]);
+    else if (picked[slot] !== undefined) resolved.push(picked[slot]);
+    else {
+      assumed = true;
+      resolved.push(slot === 0 ? new Date().getMonth() : (resolved[slot - 1] + 1) % 12);
+    }
+  }
+  return { monthIndexes: resolved, assumed };
+};
+
+const parseWeeklyFlightingPlanRows = (sheetRows = [], vendors = [], sourceSheet = "", yearValue = "", selectedMonths = [], layoutInput = null) => {
+  const layout = layoutInput || detectWeeklyFlightingPlanLayout(sheetRows);
+  if (!layout) throw new Error("Could not detect the weekly media plan header row.");
+
+  const baseYear = Number(yearValue) || new Date().getFullYear();
+  const { monthIndexes, assumed } = resolveWeeklyPlanMonths(layout, selectedMonths);
+  const mediumLabel = inferWeeklyPlanMedium(sheetRows, layout);
+  const warnings = [];
+  const parsedRows = [];
+
+  if (assumed) {
+    warnings.push(`Plan covers ${layout.monthSlotCount} month(s) but not all were selected in Setup. Assumed ${monthIndexes.map((index) => PLAN_IMPORT_MONTHS[index]).join(", ")} — select the campaign months and re-upload if this is wrong.`);
+  }
+
+  // Preamble "SCOPE: LAGOS" acts as the default market.
+  const scopeRow = sheetRows.slice(0, layout.headerRow).find((row) => /^(scope|market|region)\s*:?$/i.test(planText(row?.[0])));
+  let currentRegion = scopeRow ? planText(scopeRow.find((cell, index) => index > 0 && planText(cell))) : "";
+  let currentVendor = "";
+
+  for (let rowIndex = layout.dataStartRow; rowIndex < sheetRows.length; rowIndex += 1) {
+    const row = sheetRows[rowIndex] || [];
+    if (isPlanRowEmpty(row)) continue;
+
+    const leadText = getPlanLeadCell(row).text;
+    if (/^(total|totals|grand total|sub total|subtotal|note)\b/i.test(leadText)) break;
+
+    const market = layout.marketCol >= 0 ? planText(row[layout.marketCol]) : "";
+    const channel = layout.channelCol >= 0 ? planText(row[layout.channelCol]) : "";
+    if (market) currentRegion = market;
+    if (channel) currentVendor = channel;
+
+    const daysValue = layout.daysCol >= 0 ? planText(row[layout.daysCol]) : "";
+    const timeBelt = layout.timeCol >= 0 ? normalizeWeeklyPlanTimeBand(row[layout.timeCol]) : "";
+    const ratePerSpot = Math.max(0, planCellNumber(row[layout.rateCol]));
+    const declaredSpots = Math.max(0, planCellNumber(row[layout.spotsCol]));
+
+    const weekdays = parseWeeklyPlanWeekdays(daysValue);
+    const sliceMap = new Map();
+    let scheduledFromGrid = 0;
+    layout.weekColumns.forEach(({ col, weekNumber, monthSlot }) => {
+      const count = Math.round(planCellNumber(row[col]));
+      if (count <= 0) return;
+      const monthIndex = monthIndexes[monthSlot] ?? 0;
+      const sliceYear = baseYear + (monthIndex < monthIndexes[0] ? 1 : 0);
+      const monthLabel = PLAN_IMPORT_MONTHS[monthIndex];
+      if (!sliceMap.has(monthLabel)) sliceMap.set(monthLabel, { scheduleMonth: monthLabel, dayCounts: {}, scheduledFromGrid: 0 });
+      const slice = sliceMap.get(monthLabel);
+      const targets = weekdays.length ? weekdays : [-1];
+      for (let spot = 0; spot < count; spot += 1) {
+        const day = resolveWeeklyPlanDay(sliceYear, monthIndex, weekNumber, targets[spot % targets.length]);
+        slice.dayCounts[day] = (slice.dayCounts[day] || 0) + 1;
+      }
+      slice.scheduledFromGrid += count;
+      scheduledFromGrid += count;
+    });
+
+    if (!scheduledFromGrid && !declaredSpots) continue;
+    if (!daysValue && !timeBelt && !ratePerSpot) continue;
+
+    const totalSpots = scheduledFromGrid || declaredSpots;
+    const programme = planText(row[layout.programmeCol]) || [daysValue, timeBelt].filter(Boolean).join(" ") || "Spot";
+    const discountPct = parseWeeklyPlanPercent(row[layout.discountPctCol]);
+    const importedGross = Math.max(0, planCellNumber(row[layout.grossValueCol]));
+    const computedGross = totalSpots * ratePerSpot;
+
+    const rowErrors = [];
+    const rowWarnings = [];
+    if (!currentVendor) rowErrors.push("No channel/station was detected for this row.");
+    if (!ratePerSpot) rowErrors.push("Booked rate per spot is missing.");
+    if (!totalSpots) rowErrors.push("No scheduled spots were detected.");
+    if (declaredSpots && scheduledFromGrid && declaredSpots !== scheduledFromGrid) {
+      rowWarnings.push(`Weekly marks (${scheduledFromGrid}) differ from Spots column (${declaredSpots}).`);
+    }
+    if (!weekdays.length && scheduledFromGrid) {
+      rowWarnings.push("No weekday given — spots placed on the first day of each week.");
+    }
+    if (importedGross && Math.abs(importedGross - computedGross) > 1) {
+      rowWarnings.push(`Rate card value mismatch: workbook ${fmtN(importedGross)} vs computed ${fmtN(computedGross)}.`);
+    }
+
+    const vendorDisplayName = buildMediaPlanVendorDisplayName(currentVendor, currentRegion, mediumLabel);
+    const match = findBestMediaPlanVendorMatchFromCandidates([vendorDisplayName, currentVendor], vendors);
+    const slices = sliceMap.size
+      ? Array.from(sliceMap.values())
+      : [{ scheduleMonth: "", dayCounts: {}, scheduledFromGrid: totalSpots }];
+
+    slices.forEach((slice, sliceIndex) => {
+      const sliceSpots = slice.scheduledFromGrid;
+      if (!sliceSpots) return;
+      parsedRows.push({
+        key: `${normalizeMediaPlanVendorName(vendorDisplayName || programme)}-${rowIndex}-${slice.scheduleMonth || "all"}-${sliceIndex}`,
+        sourceSheet: sourceSheet || "",
+        sourceRow: rowIndex + 1,
+        vendorName: vendorDisplayName || match.vendor?.name || "",
+        rawVendorName: currentVendor,
+        regionName: currentRegion,
+        programme,
+        weekday: daysValue,
+        timeBelt,
+        material: layout.materialCol >= 0 ? planText(row[layout.materialCol]) : "",
+        duration: normalizeDurationValue(row[layout.durationCol], "30"),
+        ratePerSpot,
+        totalSpots: sliceSpots,
+        bonusSpots: 0,
+        paidSpots: sliceSpots,
+        dayCounts: slice.dayCounts,
+        scheduleMonth: slice.scheduleMonth,
+        importedGross: sliceSpots * ratePerSpot,
+        discountPct: discountPct ?? 0,
+        hasImportedDiscountPct: discountPct !== null,
+        discountValue: 0,
+        commissionPct: 0,
+        hasImportedCommissionPct: false,
+        commissionValue: 0,
+        importedNet: 0,
+        vendorId: match.vendor?.id || "",
+        vendorMatchType: match.matchType,
+        medium: mediumLabel,
+        errors: rowErrors,
+        warnings: rowWarnings,
+      });
+    });
+
+    warnings.push(...rowErrors.map((message) => `Row ${rowIndex + 1}: ${message}`));
+    warnings.push(...rowWarnings.map((message) => `Row ${rowIndex + 1}: ${message}`));
+  }
 
   return {
     layout,
+    template: "weekly",
+    resolvedMonths: monthIndexes.map((index) => PLAN_IMPORT_MONTHS[index]),
     parsedRows,
-    blockedRows: parsedRows.filter(row => (row.errors || []).length > 0),
-    groups: grouped,
+    blockedRows: parsedRows.filter((row) => (row.errors || []).length > 0),
+    groups: groupParsedMediaPlanRows(parsedRows, mediumLabel, { discountPct: null, commissionPct: null }, { deriveNet: false }),
     warnings,
   };
+};
+
+// Picks the parser matching the sheet's template.
+const parseMediaPlanSheet = (sheetRows = [], vendors = [], sourceSheet = "", yearValue = "", selectedMonths = []) => {
+  const weeklyLayout = detectWeeklyFlightingPlanLayout(sheetRows);
+  if (weeklyLayout) return parseWeeklyFlightingPlanRows(sheetRows, vendors, sourceSheet, yearValue, selectedMonths, weeklyLayout);
+  return parseCompositeMediaPlanRows(sheetRows, vendors, sourceSheet, yearValue);
 };
 
 const normalizeProgrammeForMatch = (value = "") => normalizeMediaPlanVendorName(value).replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
@@ -2396,7 +2697,7 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
         try {
           const sheet = workbook.Sheets[sheetName];
           const sheetRows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: "" });
-          const parsed = parseCompositeMediaPlanRows(sheetRows, activeOnly(vendors), sheetName || "Sheet", year);
+          const parsed = parseMediaPlanSheet(sheetRows, activeOnly(vendors), sheetName || "Sheet", year, selectedMonths);
           if ((parsed?.parsedRows || []).length > 0) {
             parseCandidates.push({
               sheetName,
@@ -2423,6 +2724,11 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
 
       parseCandidates.sort((a, b) => b.score - a.score);
       const best = parseCandidates[0].parsed;
+      // Weekly plans say "MONTH 1/2/3"; keep the campaign months in step with what the parser used.
+      if (best.template === "weekly" && (best.resolvedMonths || []).length) {
+        const merged = PLAN_IMPORT_MONTHS.filter((month) => selectedMonths.includes(month) || best.resolvedMonths.includes(month));
+        if (merged.length !== selectedMonths.length) setSelectedMonths(merged);
+      }
 
       setParsedRows(best.parsedRows || []);
       setBlockedRows(best.blockedRows || []);
@@ -2698,9 +3004,12 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
             <Card style={{ padding: 16 }}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
                 <div>
-                  <div style={{ fontFamily: "'Syne',sans-serif", fontWeight: 700, fontSize: 15 }}>Upload Composite Media Plan</div>
+                  <div style={{ fontFamily: "'Syne',sans-serif", fontWeight: 700, fontSize: 15 }}>Upload Media Plan</div>
                   <div style={{ marginTop: 4, fontSize: 12, color: "var(--text2)" }}>
-                    The importer will detect vendor blocks, translate schedule rows into MPO-ready rows, keep bonus spots on the same line, and create draft MPOs after review.
+                    Supports the composite daily-calendar plan and the weekly flighting plan (Channel / Days / Time band with WK 1–4 per month). The template is detected automatically.
+                  </div>
+                  <div style={{ marginTop: 4, fontSize: 11, color: "var(--text3)" }}>
+                    Weekly plans: pick the campaign months first — MONTH 1, 2, 3 map to the selected months in order.
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -2708,7 +3017,7 @@ const MediaPlanImportModal = ({ vendors = [], clients = [], campaigns = [], rate
                   <input
                     ref={fileRef}
                     type="file"
-                    accept=".xlsx,.xls"
+                    accept=".xlsx,.xls,.csv"
                     onChange={(event) => handleFile(event.target.files?.[0])}
                     style={{ display: "none" }}
                   />
