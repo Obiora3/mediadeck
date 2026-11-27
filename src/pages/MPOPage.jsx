@@ -6,7 +6,7 @@ import Modal from "../components/Modal";
 import Confirm from "../components/Confirm";
 import { Btn, Field, AttachmentField, Card, Stat } from "../components/ui/primitives";
 import PrintPreview from "../components/mpo/PrintPreview";
-import { buildCSV, sanitizeMPOForExport, buildMPOHTML } from "../utils/export";
+import { buildCSV, sanitizeMPOForExport, buildMPOHTML, buildTransmitInstruction } from "../utils/export";
 import { activeOnly, archivedOnly, isArchived, archiveRecord, restoreRecord } from "../utils/records";
 import { fmtN } from "../utils/formatters";
 import {
@@ -729,7 +729,7 @@ const buildMpoPdfBytes = (mpo) => {
   addLabelValue('Campaign', mpo.campaignName || '-');
   addLabelValue('Vendor', mpo.vendorName || '-');
   addLabelValue('Medium', mpo.medium || '-');
-  addLabelValue('Transmit Instruction', mpo.transmitMsg || '-');
+  addLabelValue('Transmit Instruction', buildTransmitInstruction(mpo.spots, mpo.vendorName, mpo.transmitMsg));
 
   addSpacer(6);
   addSectionTitle('Spot Schedule');
@@ -2554,7 +2554,7 @@ const buildImportedMpoRecord = ({ group, campaign, client, vendor, rates = [], u
     agencyAddress: user?.agencyAddress || "5, Craig Street, Ogudu GRA, Lagos",
     agencyEmail: user?.agencyEmail || "",
     agencyPhone: user?.agencyPhone || "",
-    transmitMsg: `PLEASE TRANSMIT SPOTS ON ${vendor?.name || group.vendorName} AS SCHEDULED`,
+    transmitMsg: "", // blank = printed MPO generates "PLEASE TRANSMIT 45SECS & 30SECS SPOTS ON …"
     status: "draft",
     vendorName: vendor?.name || group.vendorName || "",
     vendorLocation: vendor?.location || "",
@@ -5505,7 +5505,7 @@ function MPOPage({ vendors, clients, campaigns, rates, mpos, setMpos, setVendors
                   <Field label="Start Year" value={mpoData.year} onChange={upd("year")} placeholder="2025" />
                 </div>
                 <Field label="Medium" value={mpoData.medium} onChange={upd("medium")} options={["Television","Radio","Print","Digital","OOH","Multi-Platform"]} />
-                <Field label="Transmit Instruction" value={mpoData.transmitMsg} onChange={upd("transmitMsg")} placeholder={`PLEASE TRANSMIT SPOTS ON ${vendor?.name || "VENDOR"} AS SCHEDULED`} rows={2} />
+                <Field label="Transmit Instruction" value={mpoData.transmitMsg} onChange={upd("transmitMsg")} placeholder={`Leave blank to auto-generate: ${buildTransmitInstruction(effectiveSpots, vendor?.name)}`} rows={2} />
               </div>
             </Card>
           </div>

@@ -42,6 +42,35 @@ const getSpotBonusCount = (spot = {}) => {
 };
 
 const getSpotPaidCount = (spot = {}) => Math.max(0, getSpotScheduledCount(spot) - getSpotBonusCount(spot));
+
+// Old imports saved this generic sentence; treat it as "not customised" so the
+// duration-aware wording is generated instead.
+const GENERIC_TRANSMIT_MSG = /^please transmit spots on .* as scheduled\.?$/i;
+
+/** Unique material durations in schedule order, e.g. ["45SECS", "30SECS"]. */
+export const getTransmitDurations = (spots = []) => {
+  const seen = [];
+  (spots || []).forEach((spot) => {
+    const match = String(spot?.duration ?? "").match(/\d+(?:\.\d+)?/);
+    const label = `${match ? match[0] : "30"}SECS`;
+    if (!seen.includes(label)) seen.push(label);
+  });
+  return seen.length ? seen : ["30SECS"];
+};
+
+const joinDurations = (labels = []) =>
+  labels.length <= 1 ? (labels[0] || "") : `${labels.slice(0, -1).join(", ")} & ${labels[labels.length - 1]}`;
+
+/**
+ * Transmit bar text. A custom Transmit Instruction typed on the MPO wins; otherwise
+ * "PLEASE TRANSMIT 45SECS & 30SECS SPOTS ON NAIJA FM AS SCHEDULED". Inputs are already HTML-escaped.
+ */
+export const buildTransmitInstruction = (spots = [], vendorName = "", transmitMsg = "") => {
+  const custom = String(transmitMsg || "").trim();
+  if (custom && !GENERIC_TRANSMIT_MSG.test(custom)) return custom.toUpperCase();
+  const vendor = String(vendorName || "VENDOR").toUpperCase();
+  return `PLEASE TRANSMIT ${joinDurations(getTransmitDurations(spots))} SPOTS ON ${vendor} AS SCHEDULED`;
+};
 export const sanitizeMPOForExport = (mpo) => ({
   ...mpo,
   mpoNo: escapeHtml(safeText(mpo?.mpoNo)),
@@ -262,7 +291,7 @@ export const buildMPOPdf = (mpo) => {
 
   /* transmit bar */
   RECT(ML,y,CW,13,26,58,107,null,null,null);
-  const tx=`PLEASE TRANSMIT SPOTS ON ${(mpo.vendorName||'VENDOR').toUpperCase()} AS SCHEDULED`;
+  const tx=buildTransmitInstruction(mpo.spots, mpo.vendorName, mpo.transmitMsg);
   BTC(PW/2,y+9,7,true,255,255,255,tx);
   y+=17;
 
@@ -627,7 +656,7 @@ export const buildMPOHTML = (mpo) => {
     }
   }
 
-  const firstDur = allSWD.length > 0 ? (allSWD[0].duration||"30")+"SECS" : "30SECS";
+  const transmitInstruction = buildTransmitInstruction(allSWD, vendorName, transmitMsg);
 
   const totalScheduledSpots = allSWD.reduce((sum, spot) => sum + getSpotScheduledCount(spot), 0);
   const totalBonusSpots = allSWD.reduce((sum, spot) => sum + getSpotBonusCount(spot), 0);
@@ -750,7 +779,7 @@ export const buildMPOHTML = (mpo) => {
     </div>
   </div>
 
-  <div class="tx-bar">PLEASE TRANSMIT ${firstDur} SPOTS ON ${(vendorName||"").toUpperCase()} AS SCHEDULED</div>
+  <div class="tx-bar">${transmitInstruction}</div>
 
   ${allCalendarHTML}
 
