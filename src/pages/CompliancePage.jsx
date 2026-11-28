@@ -16,6 +16,8 @@ import { updateMpoExecutionInSupabase } from "../services/mpos";
 import { createAuditEventInSupabase, notifyExecutionUpdate } from "../services/notifications";
 import { getMpoPeriods, resolveSpotPeriod } from "../utils/mpoPeriod";
 
+const RECON_PAGE_SIZE = 20;
+
 const MONTHS = [
   "january",
   "february",
@@ -826,6 +828,11 @@ function CompliancePage({ user, vendors = [], clients = [], campaigns = [], mpos
     vendorId: "",
     campaignId: "",
   });
+  const [reconPage, setReconPage] = useState(1);
+  const updateFilters = (updater) => {
+    setFilters(updater);
+    setReconPage(1);
+  };
   const fileInputRef = useRef(null);
 
   const canApply = hasPermission(user, "manageMpos") || hasPermission(user, "manageMpoStatus");
@@ -852,6 +859,12 @@ function CompliancePage({ user, vendors = [], clients = [], campaigns = [], mpos
       ].some(value => normalizeText(value).includes(term));
     });
   }, [results, filters]);
+
+  const reconPageCount = Math.max(1, Math.ceil(filteredResults.length / RECON_PAGE_SIZE));
+  const currentReconPage = Math.min(reconPage, reconPageCount);
+  const reconPageStart = (currentReconPage - 1) * RECON_PAGE_SIZE;
+  const pagedResults = filteredResults.slice(reconPageStart, reconPageStart + RECON_PAGE_SIZE);
+  const reconPageEnd = reconPageStart + pagedResults.length;
 
   const selectedResult = useMemo(() => {
     if (selectedMpoId) return results.find(result => result.mpo.id === selectedMpoId) || null;
@@ -1052,16 +1065,16 @@ function CompliancePage({ user, vendors = [], clients = [], campaigns = [], mpos
               <span style={{ color: "var(--accent)", fontWeight: 800 }}>Browse</span>
             </button>
           </div>
-          <Field label="Vendor" value={filters.vendorId} onChange={value => setFilters(prev => ({ ...prev, vendorId: value }))} placeholder="All Vendors" options={activeOnly(vendors).map(vendor => ({ value: vendor.id, label: vendor.name }))} />
-          <Field label="Campaign" value={filters.campaignId} onChange={value => setFilters(prev => ({ ...prev, campaignId: value }))} placeholder="All Campaigns" options={activeOnly(campaigns).map(campaign => ({ value: campaign.id, label: campaign.name }))} />
-          <Field label="Compliance" value={filters.status} onChange={value => setFilters(prev => ({ ...prev, status: value }))} placeholder="All States" options={[
+          <Field label="Vendor" value={filters.vendorId} onChange={value => updateFilters(prev => ({ ...prev, vendorId: value }))} placeholder="All Vendors" options={activeOnly(vendors).map(vendor => ({ value: vendor.id, label: vendor.name }))} />
+          <Field label="Campaign" value={filters.campaignId} onChange={value => updateFilters(prev => ({ ...prev, campaignId: value }))} placeholder="All Campaigns" options={activeOnly(campaigns).map(campaign => ({ value: campaign.id, label: campaign.name }))} />
+          <Field label="Compliance" value={filters.status} onChange={value => updateFilters(prev => ({ ...prev, status: value }))} placeholder="All States" options={[
             { value: "completed", label: "Complete" },
             { value: "exceptions", label: "Needs Review" },
             { value: "pending", label: "Pending" },
           ]} />
           <div>
             <label style={{ fontSize: 11, fontWeight: 600, color: "var(--text3)", textTransform: "uppercase", letterSpacing: ".08em", marginBottom: 5, display: "block" }}>Search</label>
-            <input value={filters.search} onChange={event => setFilters(prev => ({ ...prev, search: event.target.value }))} placeholder="MPO, vendor, client, campaign" style={inputStyle} />
+            <input value={filters.search} onChange={event => updateFilters(prev => ({ ...prev, search: event.target.value }))} placeholder="MPO, vendor, client, campaign" style={inputStyle} />
           </div>
         </div>
       </Card>
@@ -1101,7 +1114,7 @@ function CompliancePage({ user, vendors = [], clients = [], campaigns = [], mpos
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredResults.map(result => {
+                  {pagedResults.map(result => {
                     const isSelected = selectedResult?.mpo.id === result.mpo.id;
                     const applying = applyingIds.includes(result.mpo.id);
                     return (
@@ -1148,6 +1161,19 @@ function CompliancePage({ user, vendors = [], clients = [], campaigns = [], mpos
                   })}
                 </tbody>
               </table>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginTop: 12 }}>
+              <span style={{ fontSize: 12, color: "var(--text2)" }}>
+                Showing {reconPageStart + 1}–{reconPageEnd} of {filteredResults.length}
+              </span>
+              {reconPageCount > 1 ? (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Btn variant="ghost" size="sm" disabled={currentReconPage <= 1} onClick={() => setReconPage(currentReconPage - 1)}>←</Btn>
+                  <span style={{ fontSize: 12, color: "var(--text2)", whiteSpace: "nowrap" }}>Page {currentReconPage} of {reconPageCount}</span>
+                  <Btn variant="ghost" size="sm" disabled={currentReconPage >= reconPageCount} onClick={() => setReconPage(currentReconPage + 1)}>→</Btn>
+                </div>
+              ) : null}
             </div>
           </Card>
 
